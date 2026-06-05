@@ -1,4 +1,6 @@
-/*Copyright (c), Afif Ali Saadman*/<?php
+<?php
+/*Copyright (c), Afif Ali Saadman*/
+
 declare(strict_types=1);
 
 session_start();
