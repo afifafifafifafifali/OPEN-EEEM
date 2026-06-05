@@ -3,9 +3,12 @@ name = str(input("Enter your journal name: "))
 short_name = str(input("Enter your journal short name: "))
 timezone = str(input("Enter your timezone name(IANA FORMAT: "))
 data = """
+
+<?php
+
 /* THIS IS A SCRIPT GENERATED SYSTEM ,VERSION __version__ . DO NOT EDIT. 
 COPYRIGHT(C),OPEN-EEMS PROJECT*/
-<?php
+
 declare(strict_types=1);
 
 session_start();
