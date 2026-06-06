@@ -5,204 +5,468 @@ timezone = str(input("Enter your timezone name(IANA FORMAT: "))
 data = """
 
 <?php
-
 /* THIS IS A SCRIPT GENERATED SYSTEM ,VERSION __version__ . DO NOT EDIT. 
 COPYRIGHT(C),OPEN-EEMS PROJECT*/
-
 declare(strict_types=1);
 
 session_start();
-date_default_timezone_set('__timezone__');
+date_default_timezone_set(__timezone__);
 
 $dataDir = __DIR__ . DIRECTORY_SEPARATOR . 'data';
-$dataFile = $dataDir . DIRECTORY_SEPARATOR . 'editorial.json';
+$dbPath = $dataDir . DIRECTORY_SEPARATOR . 'editorial.db';
+$jsonPath = $dataDir . DIRECTORY_SEPARATOR . 'editorial.json';
 $uploadDir = $dataDir . DIRECTORY_SEPARATOR . 'uploads';
 
 if (!is_dir($dataDir)) {
     mkdir($dataDir, 0775, true);
 }
-
 if (!is_dir($uploadDir)) {
     mkdir($uploadDir, 0775, true);
 }
+
+class _Db
+{
+    private SQLite3 $db;
+    public function __construct(SQLite3 $db) { $this->db = $db; }
+    public function prepare(string $sql): _St { return new _St($this->db->prepare($sql)); }
+    public function query(string $sql): _St
+    {
+        $ret = $this->db->query($sql);
+        return new _St(null, $ret);
+    }
+    public function exec(string $sql): bool { return (bool) $this->db->exec($sql); }
+    public function lastInsertId(): int { return $this->db->lastInsertRowID(); }
+}
+
+class _St
+{
+    private ?SQLite3Stmt $stmt;
+    private ?SQLite3Result $result;
+    public function __construct(?SQLite3Stmt $stmt = null, ?SQLite3Result $result = null)
+    {
+        $this->stmt = $stmt;
+        $this->result = $result;
+    }
+    public function execute(array $params = []): self
+    {
+        if ($this->stmt) {
+            foreach ($params as $i => $val) {
+                $this->stmt->bindValue($i + 1, $val);
+            }
+            $ret = $this->stmt->execute();
+            $this->result = $ret ?: null;
+        }
+        return $this;
+    }
+    public function fetch(): array|false
+    {
+        return $this->result ? $this->result->fetchArray(SQLITE3_ASSOC) : false;
+    }
+    public function fetchAll(): array
+    {
+        $rows = [];
+        if (!$this->result) return $rows;
+        while ($row = $this->result->fetchArray(SQLITE3_ASSOC)) {
+            $rows[] = $row;
+        }
+        return $rows;
+    }
+}
+
+function getDB(): object
+{
+    global $dbPath;
+    static $driver = null;
+    if ($driver !== null) {
+        return $driver;
+    }
+
+    if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+        $pdo = new PDO('sqlite:' . $dbPath, null, null, [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            PDO::ATTR_EMULATE_PREPARES => false,
+        ]);
+        $pdo->exec('PRAGMA journal_mode=WAL');
+        $pdo->exec('PRAGMA foreign_keys=ON');
+        $driver = $pdo;
+        return $driver;
+    }
+
+    if (class_exists('SQLite3')) {
+        $sqlite = new SQLite3($dbPath);
+        $sqlite->enableExceptions(true);
+        $sqlite->exec('PRAGMA journal_mode=WAL');
+        $sqlite->exec('PRAGMA foreign_keys=ON');
+        $driver = new _Db($sqlite);
+        return $driver;
+    }
+
+    throw new RuntimeException('SQLite not available. Enable pdo_sqlite or sqlite3 in php.ini.');
+}
+
+function initDB(): void
+{
+    global $jsonPath;
+    $db = getDB();
+
+    $db->exec('
+        CREATE TABLE IF NOT EXISTS next_ids (
+            bucket TEXT PRIMARY KEY,
+            value INTEGER NOT NULL DEFAULT 1
+        )
+    ');
+    $db->exec('
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            email TEXT NOT NULL UNIQUE,
+            role TEXT NOT NULL,
+            expertise TEXT NOT NULL DEFAULT \'\',
+            password_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+    ');
+    $db->exec('
+        CREATE TABLE IF NOT EXISTS submissions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tracking_code TEXT NOT NULL,
+            title TEXT NOT NULL,
+            author_id INTEGER NOT NULL,
+            author_name TEXT NOT NULL,
+            author_email TEXT NOT NULL,
+            section TEXT NOT NULL,
+            abstract TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT \'Needs Editor Triage\',
+            priority INTEGER NOT NULL DEFAULT 3,
+            editor_id INTEGER,
+            files TEXT NOT NULL DEFAULT \'{}\',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    ');
+    $db->exec('
+        CREATE TABLE IF NOT EXISTS reviews (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            submission_id INTEGER NOT NULL,
+            reviewer_id INTEGER NOT NULL,
+            recommendation TEXT NOT NULL DEFAULT \'Pending\',
+            confidence INTEGER NOT NULL DEFAULT 3,
+            task_note TEXT NOT NULL DEFAULT \'\',
+            comments_to_editor TEXT NOT NULL DEFAULT \'\',
+            comments_to_author TEXT NOT NULL DEFAULT \'\',
+            due_at TEXT NOT NULL,
+            completed_at TEXT
+        )
+    ');
+    $db->exec('
+        CREATE TABLE IF NOT EXISTS decisions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            submission_id INTEGER NOT NULL,
+            editor_id INTEGER NOT NULL,
+            decision TEXT NOT NULL,
+            note TEXT NOT NULL DEFAULT \'\',
+            created_at TEXT NOT NULL
+        )
+    ');
+    $db->exec('
+        CREATE TABLE IF NOT EXISTS activity_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            submission_id INTEGER,
+            actor TEXT NOT NULL,
+            event TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+    ');
+    $db->exec('
+        CREATE TABLE IF NOT EXISTS contests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL,
+            deadline TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT \'pending\',
+            created_by INTEGER NOT NULL,
+            banned_user_ids TEXT NOT NULL DEFAULT \'[]\',
+            created_at TEXT NOT NULL
+        )
+    ');
+    $db->exec('
+        CREATE TABLE IF NOT EXISTS contest_submissions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            contest_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            user_name TEXT NOT NULL,
+            title TEXT NOT NULL,
+            file TEXT NOT NULL DEFAULT \'{}\',
+            submitted_at TEXT NOT NULL
+        )
+    ');
+    $db->exec('
+        CREATE TABLE IF NOT EXISTS contest_reviews (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            contest_submission_id INTEGER NOT NULL,
+            reviewer_id INTEGER NOT NULL,
+            reviewer_name TEXT NOT NULL,
+            score INTEGER NOT NULL DEFAULT 0,
+            comment TEXT NOT NULL DEFAULT \'\',
+            submitted_at TEXT NOT NULL
+        )
+    ');
+    $db->exec('
+        CREATE TABLE IF NOT EXISTS contest_final_scores (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            contest_submission_id INTEGER NOT NULL,
+            editor_id INTEGER NOT NULL,
+            final_score INTEGER NOT NULL DEFAULT 0,
+            submitted_at TEXT NOT NULL
+        )
+    ');
+
+    $row = $db->query('SELECT COUNT(*) AS c FROM next_ids')->fetch();
+    if ((int)$row['c'] === 0) {
+        $buckets = [
+            'users', 'submissions', 'reviews', 'decisions', 'activity_log',
+            'contests', 'contest_submissions', 'contest_reviews', 'contest_final_scores',
+        ];
+        $stmt = $db->prepare('INSERT INTO next_ids (bucket, value) VALUES (?, 1)');
+        foreach ($buckets as $b) {
+            $stmt->execute([$b]);
+        }
+    }
+
+    if (is_file($jsonPath)) {
+        migrateFromJson();
+    }
+}
+
+function migrateFromJson(): void
+{
+    global $jsonPath;
+    $decoded = json_decode((string) file_get_contents($jsonPath), true);
+    if (!is_array($decoded)) {
+        return;
+    }
+    $db = getDB();
+
+    if (!empty($decoded['next_ids'])) {
+        $stmt = $db->prepare('UPDATE next_ids SET value = ? WHERE bucket = ?');
+        foreach ($decoded['next_ids'] as $bucket => $value) {
+            $stmt->execute([(int)$value, $bucket]);
+        }
+    }
+
+    if (!empty($decoded['users'])) {
+        $stmt = $db->prepare('INSERT OR IGNORE INTO users (id, name, email, role, expertise, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
+        foreach ($decoded['users'] as $u) {
+            $stmt->execute([
+                (int)$u['id'], $u['name'], $u['email'], $u['role'],
+                $u['expertise'] ?? '', $u['password_hash'], $u['created_at']
+            ]);
+        }
+    }
+
+    if (!empty($decoded['submissions'])) {
+        $stmt = $db->prepare('INSERT OR IGNORE INTO submissions (id, tracking_code, title, author_id, author_name, author_email, section, abstract, status, priority, editor_id, files, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+        foreach ($decoded['submissions'] as $s) {
+            $stmt->execute([
+                (int)$s['id'], $s['tracking_code'], $s['title'],
+                (int)$s['author_id'], $s['author_name'], $s['author_email'],
+                $s['section'], $s['abstract'], $s['status'], (int)($s['priority'] ?? 3),
+                $s['editor_id'] !== null ? (int)$s['editor_id'] : null,
+                json_encode($s['files'] ?? [], JSON_UNESCAPED_SLASHES),
+                $s['created_at'], $s['updated_at']
+            ]);
+        }
+    }
+
+    if (!empty($decoded['reviews'])) {
+        $stmt = $db->prepare('INSERT OR IGNORE INTO reviews (id, submission_id, reviewer_id, recommendation, confidence, task_note, comments_to_editor, comments_to_author, due_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+        foreach ($decoded['reviews'] as $r) {
+            $stmt->execute([
+                (int)$r['id'], (int)$r['submission_id'], (int)$r['reviewer_id'],
+                $r['recommendation'], (int)($r['confidence'] ?? 3),
+                $r['task_note'] ?? '', $r['comments_to_editor'] ?? '', $r['comments_to_author'] ?? '',
+                $r['due_at'], $r['completed_at'] ?? null
+            ]);
+        }
+    }
+
+    if (!empty($decoded['decisions'])) {
+        $stmt = $db->prepare('INSERT OR IGNORE INTO decisions (id, submission_id, editor_id, decision, note, created_at) VALUES (?, ?, ?, ?, ?, ?)');
+        foreach ($decoded['decisions'] as $d) {
+            $stmt->execute([
+                (int)$d['id'], (int)$d['submission_id'], (int)$d['editor_id'],
+                $d['decision'], $d['note'] ?? '', $d['created_at']
+            ]);
+        }
+    }
+
+    if (!empty($decoded['activity_log'])) {
+        $stmt = $db->prepare('INSERT OR IGNORE INTO activity_log (id, submission_id, actor, event, created_at) VALUES (?, ?, ?, ?, ?)');
+        foreach ($decoded['activity_log'] as $l) {
+            $stmt->execute([
+                (int)$l['id'],
+                $l['submission_id'] !== null ? (int)$l['submission_id'] : null,
+                $l['actor'], $l['event'], $l['created_at']
+            ]);
+        }
+    }
+
+    if (!empty($decoded['contests'])) {
+        $stmt = $db->prepare('INSERT OR IGNORE INTO contests (id, name, description, deadline, status, created_by, banned_user_ids, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+        foreach ($decoded['contests'] as $c) {
+            $stmt->execute([
+                (int)$c['id'], $c['name'], $c['description'], $c['deadline'],
+                $c['status'], (int)$c['created_by'],
+                json_encode($c['banned_user_ids'] ?? [], JSON_UNESCAPED_SLASHES),
+                $c['created_at']
+            ]);
+        }
+    }
+
+    if (!empty($decoded['contest_submissions'])) {
+        $stmt = $db->prepare('INSERT OR IGNORE INTO contest_submissions (id, contest_id, user_id, user_name, title, file, submitted_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
+        foreach ($decoded['contest_submissions'] as $cs) {
+            $stmt->execute([
+                (int)$cs['id'], (int)$cs['contest_id'], (int)$cs['user_id'],
+                $cs['user_name'], $cs['title'],
+                json_encode($cs['file'] ?? [], JSON_UNESCAPED_SLASHES),
+                $cs['submitted_at']
+            ]);
+        }
+    }
+
+    if (!empty($decoded['contest_reviews'])) {
+        $stmt = $db->prepare('INSERT OR IGNORE INTO contest_reviews (id, contest_submission_id, reviewer_id, reviewer_name, score, comment, submitted_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
+        foreach ($decoded['contest_reviews'] as $cr) {
+            $stmt->execute([
+                (int)$cr['id'], (int)$cr['contest_submission_id'], (int)$cr['reviewer_id'],
+                $cr['reviewer_name'], (int)$cr['score'], $cr['comment'] ?? '', $cr['submitted_at']
+            ]);
+        }
+    }
+
+    if (!empty($decoded['contest_final_scores'])) {
+        $stmt = $db->prepare('INSERT OR IGNORE INTO contest_final_scores (id, contest_submission_id, editor_id, final_score, submitted_at) VALUES (?, ?, ?, ?, ?)');
+        foreach ($decoded['contest_final_scores'] as $fs) {
+            $stmt->execute([
+                (int)$fs['id'], (int)$fs['contest_submission_id'], (int)$fs['editor_id'],
+                (int)$fs['final_score'], $fs['submitted_at']
+            ]);
+        }
+    }
+
+    unlink($jsonPath);
+}
+
+initDB();
+$db = getDB();
 
 function h(string|int|null $value): string
 {
     return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
 }
 
-function blankStore(): array
+function nextId(string $bucket): int
 {
-    return [
-        'next_ids' => [
-            'users' => 1,
-            'submissions' => 1,
-            'reviews' => 1,
-            'decisions' => 1,
-            'activity_log' => 1,
-            'contests' => 1,
-            'contest_submissions' => 1,
-            'contest_reviews' => 1,
-            'contest_final_scores' => 1,
-        ],
-        'users' => [],
-        'submissions' => [],
-        'reviews' => [],
-        'decisions' => [],
-        'activity_log' => [],
-        'contests' => [],
-        'contest_submissions' => [],
-        'contest_reviews' => [],
-        'contest_final_scores' => [],
-    ];
+    $db = getDB();
+    $db->prepare('UPDATE next_ids SET value = value + 1 WHERE bucket = ?')->execute([$bucket]);
+    $row = $db->prepare('SELECT value FROM next_ids WHERE bucket = ?')->execute([$bucket])->fetch();
+    return (int)$row['value'];
 }
 
-function loadStore(string $dataFile): array
+function addLog(?int $submissionId, string $actor, string $event): void
 {
-    if (!is_file($dataFile)) {
-        return blankStore();
-    }
-
-    $decoded = json_decode((string) file_get_contents($dataFile), true);
-    if (!is_array($decoded)) {
-        return blankStore();
-    }
-
-    return array_replace_recursive(blankStore(), $decoded);
+    $db = getDB();
+    $stmt = $db->prepare('INSERT INTO activity_log (submission_id, actor, event, created_at) VALUES (?, ?, ?, ?)');
+    $stmt->execute([$submissionId, $actor, $event, date('d-m-Y H:i:s')]);
 }
 
-function saveStore(string $dataFile, array $store): void
+function findById(string $table, int $id): ?array
 {
-    file_put_contents($dataFile, json_encode($store, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL, LOCK_EX);
+    $db = getDB();
+    $stmt = $db->prepare("SELECT * FROM \"$table\" WHERE id = ?");
+    $stmt->execute([$id]);
+    $row = $stmt->fetch();
+    return $row ?: null;
 }
 
-function nextId(array &$store, string $bucket): int
+function findUserByEmail(string $email): ?array
 {
-    $id = (int) $store['next_ids'][$bucket];
-    $store['next_ids'][$bucket] = $id + 1;
-
-    return $id;
+    $db = getDB();
+    $stmt = $db->prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?)');
+    $stmt->execute([$email]);
+    $row = $stmt->fetch();
+    return $row ?: null;
 }
 
-function addLog(array &$store, ?int $submissionId, string $actor, string $event): void
-{
-    $store['activity_log'][] = [
-        'id' => nextId($store, 'activity_log'),
-        'submission_id' => $submissionId,
-        'actor' => $actor,
-        'event' => $event,
-        'created_at' => date('d-m-Y H:i:s'),
-    ];
-}
-
-function findById(array $rows, int $id): ?array
-{
-    foreach ($rows as $row) {
-        if ((int) $row['id'] === $id) {
-            return $row;
-        }
-    }
-
-    return null;
-}
-
-function findUserByEmail(array $users, string $email): ?array
-{
-    foreach ($users as $user) {
-        if (strtolower($user['email']) === strtolower($email)) {
-            return $user;
-        }
-    }
-
-    return null;
-}
-
-function replaceById(array &$rows, int $id, array $replacement): void
-{
-    foreach ($rows as $index => $row) {
-        if ((int) $row['id'] === $id) {
-            $rows[$index] = $replacement;
-            return;
-        }
-    }
-}
-
-function findSubmissionFile(array $store, int $submissionId, string $fileKey): ?array
+function findSubmissionFile(int $submissionId, string $fileKey): ?array
 {
     $allowedKeys = ['pdf', 'latex', 'supplementary'];
     if (!in_array($fileKey, $allowedKeys, true)) {
         return null;
     }
-
-    $submission = findById($store['submissions'], $submissionId);
-    if (!$submission || empty($submission['files'][$fileKey])) {
+    $submission = findById('submissions', $submissionId);
+    if (!$submission) {
         return null;
     }
-
-    return $submission['files'][$fileKey];
+    $files = json_decode($submission['files'] ?? '{}', true);
+    if (empty($files[$fileKey])) {
+        return null;
+    }
+    return $files[$fileKey];
 }
 
 function statusBadge(string $status): string
 {
     $class = strtolower(str_replace(' ', '-', $status));
-
     return '<span class="badge badge-' . h($class) . '">' . h($status) . '</span>';
 }
 
 function fileLinks(array $submission): string
 {
-    if (empty($submission['files'])) {
+    $files = json_decode($submission['files'] ?? '{}', true);
+    if (empty($files)) {
         return '<span class="small">Files: legacy record has no upload package</span>';
     }
-
     $links = [];
     foreach (['pdf' => 'PDF', 'latex' => 'LaTeX', 'supplementary' => 'TXT'] as $key => $label) {
-        if (!empty($submission['files'][$key])) {
+        if (!empty($files[$key])) {
             $links[] = '<a href="?download_submission=' . h($submission['id']) . '&file=' . h($key) . '">' . h($label) . '</a>';
         }
     }
-
     return '<span class="small">Download: ' . implode(' | ', $links) . '</span>';
 }
 
-function latestDecisionForSubmission(array $decisions, int $submissionId): ?array
+function latestDecisionForSubmission(int $submissionId): ?array
 {
-    $latest = null;
-    foreach ($decisions as $decision) {
-        if ((int) $decision['submission_id'] !== $submissionId) {
-            continue;
-        }
-        if (!$latest || strcmp($decision['created_at'], $latest['created_at']) > 0) {
-            $latest = $decision;
-        }
-    }
-
-    return $latest;
+    $db = getDB();
+    $stmt = $db->prepare('SELECT * FROM decisions WHERE submission_id = ? ORDER BY created_at DESC LIMIT 1');
+    $stmt->execute([$submissionId]);
+    $row = $stmt->fetch();
+    return $row ?: null;
 }
 
-function completedAuthorReviews(array $reviews, int $submissionId): array
+function completedAuthorReviews(int $submissionId): array
 {
-    return array_values(array_filter($reviews, function (array $review) use ($submissionId): bool {
-        return (int) $review['submission_id'] === $submissionId
-            && !empty($review['completed_at'])
-            && trim((string) ($review['comments_to_author'] ?? '')) !== '';
-    }));
+    $db = getDB();
+    $stmt = $db->prepare("SELECT * FROM reviews WHERE submission_id = ? AND completed_at IS NOT NULL AND TRIM(comments_to_author) != ''");
+    $stmt->execute([$submissionId]);
+    return $stmt->fetchAll();
 }
 
-function authorFeedback(array $store, array $submission): string
+function authorFeedback(array $submission): string
 {
-    $decision = latestDecisionForSubmission($store['decisions'], (int) $submission['id']);
+    $decision = latestDecisionForSubmission((int)$submission['id']);
     if (!$decision) {
         return '<span class="small">Decision feedback will appear here after an editor records a decision.</span>';
     }
-
     $html = '<div class="feedback"><strong>Decision Feedback</strong>';
     $html .= '<p><span class="small">Editor decision:</span> ' . h($decision['decision']) . '</p>';
     if (trim((string) ($decision['note'] ?? '')) !== '') {
         $html .= '<p><span class="small">Editor comments:</span> ' . nl2br(h($decision['note'])) . '</p>';
     }
-
-    $authorReviews = completedAuthorReviews($store['reviews'], (int) $submission['id']);
+    $authorReviews = completedAuthorReviews((int)$submission['id']);
     if (count($authorReviews) > 0) {
         foreach ($authorReviews as $index => $review) {
             $html .= '<p><span class="small">Reviewer ' . h($index + 1) . ' comments:</span> ' . nl2br(h($review['comments_to_author'])) . '</p>';
@@ -210,7 +474,6 @@ function authorFeedback(array $store, array $submission): string
     } else {
         $html .= '<p><span class="small">Reviewer comments:</span> No author-facing reviewer comments filed yet.</p>';
     }
-
     return $html . '</div>';
 }
 
@@ -224,7 +487,6 @@ function requireFields(array $source, array $fields): array
         }
         $clean[$field] = $value;
     }
-
     return $clean;
 }
 
@@ -233,35 +495,29 @@ function uploadRequiredFile(string $field, string $targetDir, string $baseName, 
     if (!isset($_FILES[$field]) || !is_array($_FILES[$field])) {
         throw new RuntimeException('Missing required upload: ' . $field);
     }
-
     $file = $_FILES[$field];
     if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
         throw new RuntimeException('Upload failed for: ' . $field);
     }
-
     $originalName = (string) ($file['name'] ?? '');
     $actualExtension = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
     if ($actualExtension !== $extension) {
         throw new RuntimeException('Invalid file type for ' . $field . '. Required: .' . $extension);
     }
-
     if ($mimePrefix !== '' && function_exists('mime_content_type')) {
         $detectedMime = mime_content_type((string) $file['tmp_name']) ?: '';
         if (!str_starts_with($detectedMime, $mimePrefix)) {
             throw new RuntimeException('Invalid file content for ' . $field . '.');
         }
     }
-
     if (!is_dir($targetDir)) {
         mkdir($targetDir, 0775, true);
     }
-
     $storedName = $baseName . '.' . $extension;
     $targetPath = $targetDir . DIRECTORY_SEPARATOR . $storedName;
     if (!move_uploaded_file((string) $file['tmp_name'], $targetPath)) {
         throw new RuntimeException('Could not store upload: ' . $field);
     }
-
     return [
         'original_name' => $originalName,
         'stored_name' => $storedName,
@@ -270,64 +526,51 @@ function uploadRequiredFile(string $field, string $targetDir, string $baseName, 
     ];
 }
 
-function reviewsForSubmission(array $store, int $submissionId): array
+function reviewsForSubmission(int $submissionId): array
 {
-    $result = [];
-    foreach ($store['reviews'] as $review) {
-        if ((int) $review['submission_id'] !== $submissionId) {
-            continue;
-        }
-        $reviewer = findById($store['users'], (int) $review['reviewer_id']);
-        $review['_reviewer_name'] = $reviewer ? $reviewer['name'] : 'Unknown Reviewer';
-        $review['_reviewer_expertise'] = $reviewer ? ($reviewer['expertise'] ?? '') : '';
-        $result[] = $review;
-    }
+    $db = getDB();
+    $stmt = $db->prepare('SELECT r.*, u.name AS _reviewer_name, u.expertise AS _reviewer_expertise FROM reviews r LEFT JOIN users u ON u.id = r.reviewer_id WHERE r.submission_id = ?');
+    $stmt->execute([$submissionId]);
+    $result = $stmt->fetchAll();
     usort($result, fn($a, $b) => (int)!empty($a['completed_at']) <=> (int)!empty($b['completed_at']));
     return $result;
 }
 
-function contestById(array $store, int $id): ?array
+function contestById(int $id): ?array
 {
-    return findById($store['contests'], $id);
+    return findById('contests', $id);
 }
 
-function contestSubmissionsForContest(array $store, int $contestId): array
+function contestSubmissionsForContest(int $contestId): array
 {
-    return array_values(array_filter($store['contest_submissions'], fn($s) => (int)$s['contest_id'] === $contestId));
+    $db = getDB();
+    $stmt = $db->prepare('SELECT * FROM contest_submissions WHERE contest_id = ?');
+    $stmt->execute([$contestId]);
+    return $stmt->fetchAll();
 }
 
-function contestReviewsForSubmission(array $store, int $submissionId): array
+function contestReviewsForSubmission(int $submissionId): array
 {
-    return array_values(array_filter($store['contest_reviews'], fn($r) => (int)$r['contest_submission_id'] === $submissionId));
+    $db = getDB();
+    $stmt = $db->prepare('SELECT * FROM contest_reviews WHERE contest_submission_id = ?');
+    $stmt->execute([$submissionId]);
+    return $stmt->fetchAll();
 }
 
-function contestFinalScoreForSubmission(array $store, int $submissionId): ?array
+function contestFinalScoreForSubmission(int $submissionId): ?array
 {
-    foreach ($store['contest_final_scores'] as $fs) {
-        if ((int)$fs['contest_submission_id'] === $submissionId) {
-            return $fs;
-        }
-    }
-    return null;
+    $db = getDB();
+    $stmt = $db->prepare('SELECT * FROM contest_final_scores WHERE contest_submission_id = ? LIMIT 1');
+    $stmt->execute([$submissionId]);
+    $row = $stmt->fetch();
+    return $row ?: null;
 }
 
 function isBannedFromContest(array $contest, int $userId): bool
 {
-    return in_array($userId, $contest['banned_user_ids'] ?? []);
+    $banned = json_decode($contest['banned_user_ids'] ?? '[]', true);
+    return in_array($userId, $banned);
 }
-
-$store = loadStore($dataFile);
-
-foreach ($store['submissions'] as &$submission) {
-    $hasReviews = count(array_filter($store['reviews'], fn($r) => (int)$r['submission_id'] === (int)$submission['id'])) > 0;
-    $hasDecision = count(array_filter($store['decisions'], fn($d) => (int)$d['submission_id'] === (int)$submission['id'])) > 0;
-    
-    if ($hasReviews && !$hasDecision && $submission['status'] !== 'Needs Editor Triage') {
-        $submission['status'] = 'Needs Editor Triage';
-        $submission['updated_at'] = date('d-m-Y H:i:s');
-    }
-}
-unset($submission); 
 
 $flash = '';
 $error = '';
@@ -336,32 +579,29 @@ if (empty($_SESSION['csrf'])) {
     $_SESSION['csrf'] = bin2hex(random_bytes(16));
 }
 
-$hasAdmin = count(array_filter($store['users'], fn (array $user): bool => $user['role'] === 'admin')) > 0;
+$hasAdmin = (int)getDB()->query('SELECT COUNT(*) AS c FROM users WHERE role = \'admin\'')->fetch()['c'] > 0;
 $downloadSubmissionId = (int) ($_GET['download_submission'] ?? 0);
 $downloadFileKey = (string) ($_GET['file'] ?? '');
 
 if ($downloadSubmissionId > 0 && $downloadFileKey !== '') {
-    $currentUser = findById($store['users'], (int) ($_SESSION['user_id'] ?? 0));
-    $submission = findById($store['submissions'], $downloadSubmissionId);
-    $file = findSubmissionFile($store, $downloadSubmissionId, $downloadFileKey);
+    $currentUser = findById('users', (int) ($_SESSION['user_id'] ?? 0));
+    $submission = findById('submissions', $downloadSubmissionId);
+    $file = findSubmissionFile($downloadSubmissionId, $downloadFileKey);
     $canDownload = $currentUser && $submission && (
         in_array($currentUser['role'], ['admin', 'editor', 'reviewer'], true)
         || (int) $submission['author_id'] === (int) $currentUser['id']
     );
-
     if (!$canDownload || !$file) {
         http_response_code(403);
         echo 'Forbidden';
         exit;
     }
-
     $fullPath = __DIR__ . DIRECTORY_SEPARATOR . $file['path'];
     if (!is_file($fullPath)) {
         http_response_code(404);
         echo 'File not found';
         exit;
     }
-
     header('Content-Type: application/octet-stream');
     header('Content-Disposition: attachment; filename="' . basename((string) $file['original_name']) . '"');
     header('Content-Length: ' . filesize($fullPath));
@@ -371,20 +611,20 @@ if ($downloadSubmissionId > 0 && $downloadFileKey !== '') {
 
 $downloadContestId = (int) ($_GET['download_contest'] ?? 0);
 if ($downloadContestId > 0) {
-    $contestSubmission = findById($store['contest_submissions'], $downloadContestId);
-    if (!$contestSubmission || empty($contestSubmission['file'])) {
+    $contestSubmission = findById('contest_submissions', $downloadContestId);
+    if (!$contestSubmission || empty($contestSubmission['file']) || json_decode($contestSubmission['file'], true) === null) {
         http_response_code(404);
         echo 'File not found';
         exit;
     }
-    $contestFile = $contestSubmission['file'];
+    $contestFile = json_decode($contestSubmission['file'], true);
     $fullPath = __DIR__ . DIRECTORY_SEPARATOR . $contestFile['path'];
     if (!is_file($fullPath)) {
         http_response_code(404);
         echo 'File not found';
         exit;
     }
-    $currentUser = findById($store['users'], (int) ($_SESSION['user_id'] ?? 0));
+    $currentUser = findById('users', (int) ($_SESSION['user_id'] ?? 0));
     $canDownload = $currentUser && in_array($currentUser['role'], ['admin', 'editor', 'reviewer'], true)
         || ($currentUser && (int) $contestSubmission['user_id'] === (int) $currentUser['id']);
     if (!$canDownload) {
@@ -400,27 +640,20 @@ if ($downloadContestId > 0) {
 }
 
 if (isset($_GET['view']) && $_GET['view'] === 'accepted_manuscripts') {
-    $currentUser = findById($store['users'], (int) ($_SESSION['user_id'] ?? 0));
+    $currentUser = findById('users', (int) ($_SESSION['user_id'] ?? 0));
     if (!$currentUser || !in_array($currentUser['role'], ['admin', 'editor'], true)) {
         http_response_code(403);
         echo 'Access denied';
         exit;
     }
-    
-    $acceptedSubmissions = array_filter($store['submissions'], function($s) {
-        return $s['status'] === 'Accept';
-    });
-    
-    usort($acceptedSubmissions, function($a, $b) {
-        return strcmp($b['updated_at'], $a['updated_at']);
-    });
-    
+    $db = getDB();
+    $acceptedSubmissions = $db->query("SELECT * FROM submissions WHERE status = 'Accept' ORDER BY updated_at DESC")->fetchAll();
     ?>
     <!DOCTYPE html>
     <html lang="en">
     <head>
         <meta charset="utf-8">
-        <title>Accepted Manuscripts - BHSJCS</title>
+        <title>Accepted Manuscripts - __short_name__</title>
         <style>
             body {
                 font-family: 'Roboto Mono';
@@ -488,8 +721,8 @@ if (isset($_GET['view']) && $_GET['view'] === 'accepted_manuscripts') {
                 </thead>
                 <tbody>
                     <?php foreach ($acceptedSubmissions as $submission): ?>
-                        <?php 
-                        $decision = latestDecisionForSubmission($store['decisions'], (int)$submission['id']);
+                        <?php
+                        $decision = latestDecisionForSubmission((int)$submission['id']);
                         ?>
                         <tr>
                             <td><?php echo h($submission['tracking_code']); ?></td>
@@ -498,14 +731,15 @@ if (isset($_GET['view']) && $_GET['view'] === 'accepted_manuscripts') {
                             <td><?php echo h($submission['section']); ?></td>
                             <td><?php echo $decision ? h($decision['created_at']) : 'N/A'; ?></td>
                             <td class="download-links">
-                                <?php if (!empty($submission['files'])): ?>
-                                    <?php if (!empty($submission['files']['pdf'])): ?>
+                                <?php $files = json_decode($submission['files'] ?? '{}', true); ?>
+                                <?php if (!empty($files)): ?>
+                                    <?php if (!empty($files['pdf'])): ?>
                                         <a href="?download_submission=<?php echo h($submission['id']); ?>&file=pdf" target="_blank">PDF</a>
                                     <?php endif; ?>
-                                    <?php if (!empty($submission['files']['latex'])): ?>
+                                    <?php if (!empty($files['latex'])): ?>
                                         | <a href="?download_submission=<?php echo h($submission['id']); ?>&file=latex" target="_blank">LaTeX</a>
                                     <?php endif; ?>
-                                    <?php if (!empty($submission['files']['supplementary'])): ?>
+                                    <?php if (!empty($files['supplementary'])): ?>
                                         | <a href="?download_submission=<?php echo h($submission['id']); ?>&file=supplementary" target="_blank">TXT</a>
                                     <?php endif; ?>
                                 <?php else: ?>
@@ -525,13 +759,14 @@ if (isset($_GET['view']) && $_GET['view'] === 'accepted_manuscripts') {
 }
 
 if (isset($_GET['view']) && $_GET['view'] === 'archived_contests') {
-    $archivedContests = array_values(array_filter($store['contests'], fn($c) => $c['status'] === 'ended'));
+    $db = getDB();
+    $archivedContests = $db->query("SELECT * FROM contests WHERE status = 'ended'")->fetchAll();
     ?>
     <!DOCTYPE html>
     <html lang="en">
     <head>
         <meta charset="utf-8">
-        <title>Archived Contests - BHSJCS</title>
+        <title>Archived Contests - __short_name__</title>
         <style>
             body { font-family: 'Roboto Mono'; background: #14130f; color: #d9d0b5; padding: 20px; margin: 0; }
             h1 { color: #b8d66d; font-size: 24px; border-bottom: 2px solid #6e684d; padding-bottom: 10px; }
@@ -553,7 +788,7 @@ if (isset($_GET['view']) && $_GET['view'] === 'archived_contests') {
                 <thead><tr><th>Name</th><th>Deadline</th><th>Participants</th><th>View</th></tr></thead>
                 <tbody>
                 <?php foreach (array_reverse($archivedContests) as $c):
-                    $participantCount = count(contestSubmissionsForContest($store, (int)$c['id']));
+                    $participantCount = count(contestSubmissionsForContest((int)$c['id']));
                 ?>
                     <tr>
                         <td><strong><?php echo h($c['name']); ?></strong></td>
@@ -587,27 +822,22 @@ if ($requestMethod === 'POST') {
             if (strlen($clean['password']) < 8) {
                 throw new RuntimeException('Admin password must be at least 8 characters.');
             }
-
-            $admin = [
-                'id' => nextId($store, 'users'),
-                'name' => $clean['name'],
-                'email' => strtolower($clean['email']),
-                'role' => 'admin',
-                'expertise' => 'Journal administration',
-                'password_hash' => password_hash($clean['password'], PASSWORD_DEFAULT),
-                'created_at' => $now,
-            ];
-            $store['users'][] = $admin;
-            addLog($store, null, $admin['email'], 'First admin account created.');
-            saveStore($dataFile, $store);
-            $_SESSION['user_id'] = $admin['id'];
+            $adminId = nextId('users');
+            $stmt = getDB()->prepare('INSERT INTO users (id, name, email, role, expertise, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
+            $stmt->execute([
+                $adminId, $clean['name'], strtolower($clean['email']),
+                'admin', 'Journal administration',
+                password_hash($clean['password'], PASSWORD_DEFAULT), $now
+            ]);
+            addLog(null, strtolower($clean['email']), 'First admin account created.');
+            $_SESSION['user_id'] = $adminId;
             header('Location: ./');
             exit;
         }
 
         if ($action === 'login') {
             $clean = requireFields($_POST, ['email', 'password']);
-            $user = findUserByEmail($store['users'], $clean['email']);
+            $user = findUserByEmail($clean['email']);
             if (!$user || !password_verify($clean['password'], $user['password_hash'])) {
                 throw new RuntimeException('Invalid email or password.');
             }
@@ -618,26 +848,21 @@ if ($requestMethod === 'POST') {
 
         if ($action === 'register_submitter' && $hasAdmin) {
             $clean = requireFields($_POST, ['name', 'email', 'password']);
-            if (findUserByEmail($store['users'], $clean['email'])) {
+            if (findUserByEmail($clean['email'])) {
                 throw new RuntimeException('That email is already registered.');
             }
             if (strlen($clean['password']) < 8) {
                 throw new RuntimeException('Password must be at least 8 characters.');
             }
-
-            $submitter = [
-                'id' => nextId($store, 'users'),
-                'name' => $clean['name'],
-                'email' => strtolower($clean['email']),
-                'role' => 'submitter',
-                'expertise' => trim((string) ($_POST['affiliation'] ?? '')),
-                'password_hash' => password_hash($clean['password'], PASSWORD_DEFAULT),
-                'created_at' => $now,
-            ];
-            $store['users'][] = $submitter;
-            addLog($store, null, $submitter['email'], 'Submitter account self-registered.');
-            saveStore($dataFile, $store);
-            $_SESSION['user_id'] = $submitter['id'];
+            $submitterId = nextId('users');
+            $stmt = getDB()->prepare('INSERT INTO users (id, name, email, role, expertise, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
+            $stmt->execute([
+                $submitterId, $clean['name'], strtolower($clean['email']),
+                'submitter', trim((string) ($_POST['affiliation'] ?? '')),
+                password_hash($clean['password'], PASSWORD_DEFAULT), $now
+            ]);
+            addLog(null, strtolower($clean['email']), 'Submitter account self-registered.');
+            $_SESSION['user_id'] = $submitterId;
             header('Location: ./?view=submitter');
             exit;
         }
@@ -650,58 +875,51 @@ if ($requestMethod === 'POST') {
 
         if ($action === 'submit_to_contest') {
             $contestId = (int)($_POST['contest_id'] ?? 0);
-            $contest = contestById($store, $contestId);
+            $contest = contestById($contestId);
             if (!$contest) throw new RuntimeException('Contest not found.');
             if ($contest['status'] !== 'active') throw new RuntimeException('Contest is not active.');
             if ($now > $contest['deadline'] . ' 23:59:59') throw new RuntimeException('Contest deadline has passed.');
 
-            $currentUser = findById($store['users'], (int) ($_SESSION['user_id'] ?? 0));
+            $currentUser = findById('users', (int) ($_SESSION['user_id'] ?? 0));
             if (!$currentUser) {
                 $regClean = requireFields($_POST, ['name', 'email', 'password']);
                 if (strlen($regClean['password']) < 8) throw new RuntimeException('Password must be at least 8 characters.');
-                if (findUserByEmail($store['users'], $regClean['email'])) throw new RuntimeException('That email is already registered.');
-                $currentUser = [
-                    'id' => nextId($store, 'users'),
-                    'name' => $regClean['name'],
-                    'email' => strtolower($regClean['email']),
-                    'role' => 'submitter',
-                    'expertise' => '',
-                    'password_hash' => password_hash($regClean['password'], PASSWORD_DEFAULT),
-                    'created_at' => $now,
-                ];
-                $store['users'][] = $currentUser;
+                if (findUserByEmail($regClean['email'])) throw new RuntimeException('That email is already registered.');
+                $newId = nextId('users');
+                $stmt = getDB()->prepare('INSERT INTO users (id, name, email, role, expertise, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
+                $stmt->execute([
+                    $newId, $regClean['name'], strtolower($regClean['email']),
+                    'submitter', '',
+                    password_hash($regClean['password'], PASSWORD_DEFAULT), $now
+                ]);
+                $currentUser = findById('users', $newId);
                 $_SESSION['user_id'] = (int)$currentUser['id'];
-                addLog($store, null, $currentUser['email'], 'Auto-registered via contest submission.');
+                addLog(null, $currentUser['email'], 'Auto-registered via contest submission.');
             }
 
             if (isBannedFromContest($contest, (int)$currentUser['id'])) throw new RuntimeException('You are banned from this contest.');
 
-            $existingSubmission = current(array_filter($store['contest_submissions'], fn($s) =>
-                (int)$s['contest_id'] === $contestId && (int)$s['user_id'] === (int)$currentUser['id']
-            ));
-            if ($existingSubmission) throw new RuntimeException('You already submitted to this contest.');
+            $existingStmt = getDB()->prepare('SELECT COUNT(*) AS c FROM contest_submissions WHERE contest_id = ? AND user_id = ?');
+            $existingStmt->execute([$contestId, (int)$currentUser['id']]);
+            if ((int)$existingStmt->fetch()['c'] > 0) throw new RuntimeException('You already submitted to this contest.');
 
             $clean = requireFields($_POST, ['title']);
             $contestUploadDir = $uploadDir . DIRECTORY_SEPARATOR . 'contest_' . $contestId;
-            $fileKey = 'contest_pdf_' . nextId($store, 'contest_submissions');
+            $fileKey = 'contest_pdf_' . nextId('contest_submissions');
             $fileInfo = uploadRequiredFile('contest_pdf', $contestUploadDir, $fileKey, 'pdf', 'application/pdf');
 
-            $store['contest_submissions'][] = [
-                'id' => nextId($store, 'contest_submissions'),
-                'contest_id' => $contestId,
-                'user_id' => (int)$currentUser['id'],
-                'user_name' => $currentUser['name'],
-                'title' => $clean['title'],
-                'file' => $fileInfo,
-                'submitted_at' => $now,
-            ];
-            addLog($store, null, $currentUser['email'], 'Submitted to contest: ' . $contest['name']);
-            saveStore($dataFile, $store);
+            $csId = nextId('contest_submissions');
+            $stmt = getDB()->prepare('INSERT INTO contest_submissions (id, contest_id, user_id, user_name, title, file, submitted_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
+            $stmt->execute([
+                $csId, $contestId, (int)$currentUser['id'], $currentUser['name'],
+                $clean['title'], json_encode($fileInfo, JSON_UNESCAPED_SLASHES), $now
+            ]);
+            addLog(null, $currentUser['email'], 'Submitted to contest: ' . $contest['name']);
             header('Location: ?view=contest&contest_id=' . $contestId . '&ctab=myscore');
             exit;
         }
 
-        $currentUser = findById($store['users'], (int) ($_SESSION['user_id'] ?? 0));
+        $currentUser = findById('users', (int) ($_SESSION['user_id'] ?? 0));
         if (!$currentUser) {
             throw new RuntimeException('Login required.');
         }
@@ -712,230 +930,168 @@ if ($requestMethod === 'POST') {
             if (!in_array($clean['role'], $allowedRoles, true)) {
                 throw new RuntimeException('Invalid role.');
             }
-            if (findUserByEmail($store['users'], $clean['email'])) {
+            if (findUserByEmail($clean['email'])) {
                 throw new RuntimeException('That email is already registered.');
             }
             if (strlen($clean['password']) < 8) {
                 throw new RuntimeException('User password must be at least 8 characters.');
             }
-
-            $store['users'][] = [
-                'id' => nextId($store, 'users'),
-                'name' => $clean['name'],
-                'email' => strtolower($clean['email']),
-                'role' => $clean['role'],
-                'expertise' => trim((string) ($_POST['expertise'] ?? '')),
-                'password_hash' => password_hash($clean['password'], PASSWORD_DEFAULT),
-                'created_at' => $now,
-            ];
-            addLog($store, null, $currentUser['email'], 'Created ' . $clean['role'] . ' account: ' . strtolower($clean['email']));
-            saveStore($dataFile, $store);
+            $userId = nextId('users');
+            $stmt = getDB()->prepare('INSERT INTO users (id, name, email, role, expertise, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
+            $stmt->execute([
+                $userId, $clean['name'], strtolower($clean['email']),
+                $clean['role'], trim((string) ($_POST['expertise'] ?? '')),
+                password_hash($clean['password'], PASSWORD_DEFAULT), $now
+            ]);
+            addLog(null, $currentUser['email'], 'Created ' . $clean['role'] . ' account: ' . strtolower($clean['email']));
             $flash = 'User account created.';
         }
 
         if ($action === 'create_submission' && in_array($currentUser['role'], ['admin', 'submitter'], true)) {
             $clean = requireFields($_POST, ['title', 'section', 'abstract']);
-            $trackingCode = 'BHSJCS-' . date('Y') . '-' . str_pad((string) nextId($store, 'submissions'), 4, '0', STR_PAD_LEFT);
-            $submissionId = (int) substr($trackingCode, -4);
+            $subId = nextId('submissions');
+            $trackingCode = '__short_name__-' . date('Y') . '-' . str_pad((string) $subId, 4, '0', STR_PAD_LEFT);
             $submissionUploadDir = $uploadDir . DIRECTORY_SEPARATOR . $trackingCode;
             $files = [
                 'pdf' => uploadRequiredFile('manuscript_pdf', $submissionUploadDir, 'manuscript', 'pdf', 'application/pdf'),
                 'latex' => uploadRequiredFile('latex_file', $submissionUploadDir, 'source', 'tex'),
                 'supplementary' => uploadRequiredFile('supplementary_txt', $submissionUploadDir, 'supplementary', 'txt'),
             ];
-            $store['submissions'][] = [
-                'id' => $submissionId,
-                'tracking_code' => $trackingCode,
-                'title' => $clean['title'],
-                'author_id' => (int) $currentUser['id'],
-                'author_name' => $currentUser['name'],
-                'author_email' => $currentUser['email'],
-                'section' => $clean['section'],
-                'abstract' => $clean['abstract'],
-                'status' => 'Needs Editor Triage',
-                'priority' => (int) ($_POST['priority'] ?? 3),
-                'editor_id' => null,
-                'files' => $files,
-                'created_at' => $now,
-                'updated_at' => $now,
-            ];
-            addLog($store, $submissionId, $currentUser['email'], 'New manuscript submitted: ' . $trackingCode);
-            saveStore($dataFile, $store);
+            $stmt = getDB()->prepare('INSERT INTO submissions (id, tracking_code, title, author_id, author_name, author_email, section, abstract, status, priority, editor_id, files, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+            $stmt->execute([
+                $subId, $trackingCode, $clean['title'],
+                (int)$currentUser['id'], $currentUser['name'], $currentUser['email'],
+                $clean['section'], $clean['abstract'],
+                'Needs Editor Triage', (int)($_POST['priority'] ?? 3), null,
+                json_encode($files, JSON_UNESCAPED_SLASHES), $now, $now
+            ]);
+            addLog($subId, $currentUser['email'], 'New manuscript submitted: ' . $trackingCode);
             $flash = 'Submission received and placed in editor triage.';
         }
 
-            if ($action === 'assign_review' && in_array($currentUser['role'], ['admin', 'editor'], true)) {
-    $submissionId = (int) ($_POST['submission_id'] ?? 0);
-    $reviewerId = (int) ($_POST['reviewer_id'] ?? 0);
-    $submission = findById($store['submissions'], $submissionId);
-    $reviewer = findById($store['users'], $reviewerId);
-    if (!$submission || !$reviewer || !in_array($reviewer['role'], ['admin', 'reviewer'], true)) {
-        throw new RuntimeException('Invalid reviewer assignment.');
-    }
+        if ($action === 'assign_review' && in_array($currentUser['role'], ['admin', 'editor'], true)) {
+            $submissionId = (int) ($_POST['submission_id'] ?? 0);
+            $reviewerId = (int) ($_POST['reviewer_id'] ?? 0);
+            $submission = findById('submissions', $submissionId);
+            $reviewer = findById('users', $reviewerId);
+            if (!$submission || !$reviewer || !in_array($reviewer['role'], ['admin', 'reviewer'], true)) {
+                throw new RuntimeException('Invalid reviewer assignment.');
+            }
+            $reviewId = nextId('reviews');
+            $stmt = getDB()->prepare('INSERT INTO reviews (id, submission_id, reviewer_id, recommendation, confidence, task_note, comments_to_editor, comments_to_author, due_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+            $stmt->execute([
+                $reviewId, $submissionId, $reviewerId, 'Pending', 3,
+                trim((string) ($_POST['task_note'] ?? 'Evaluate methods, novelty, reproducibility, and suitability for __short_name__.')),
+                '', '',
+                trim((string) ($_POST['due_at'] ?? '')) ?: date('d-m-Y', strtotime('+14 days')),
+                null
+            ]);
+            $stmt = getDB()->prepare('UPDATE submissions SET editor_id = ?, updated_at = ? WHERE id = ?');
+            $stmt->execute([(int)$currentUser['id'], $now, $submissionId]);
+            addLog($submissionId, $currentUser['email'], 'Reviewer assigned: ' . $reviewer['email']);
+            $flash = 'Reviewer assignment dispatched.';
+        }
 
-    $store['reviews'][] = [
-        'id' => nextId($store, 'reviews'),
-        'submission_id' => $submissionId,
-        'reviewer_id' => $reviewerId,
-        'recommendation' => 'Pending',
-        'confidence' => 3,
-        'task_note' => trim((string) ($_POST['task_note'] ?? 'Evaluate methods, novelty, reproducibility, and suitability for BHSJCS.')),
-        'comments_to_editor' => '',
-        'comments_to_author' => '',
-        'due_at' => trim((string) ($_POST['due_at'] ?? '')) ?: date('d-m-Y', strtotime('+14 days')),
-        'completed_at' => null,
-    ];
-    
-    $submission['editor_id'] = (int) $currentUser['id'];
-    $submission['updated_at'] = $now;
-    
-    
-    replaceById($store['submissions'], $submissionId, $submission);
-    addLog($store, $submissionId, $currentUser['email'], 'Reviewer assigned: ' . $reviewer['email']);
-    saveStore($dataFile, $store);
-    $flash = 'Reviewer assignment dispatched.';
-}
         if ($action === 'file_review' && in_array($currentUser['role'], ['admin', 'reviewer'], true)) {
             $reviewId = (int) ($_POST['review_id'] ?? 0);
-            $review = findById($store['reviews'], $reviewId);
+            $review = findById('reviews', $reviewId);
             if (!$review || ($currentUser['role'] === 'reviewer' && (int) $review['reviewer_id'] !== (int) $currentUser['id'])) {
                 throw new RuntimeException('Invalid review.');
             }
-
-            $review['recommendation'] = (string) ($_POST['recommendation'] ?? 'Major Revision');
-            $review['confidence'] = (int) ($_POST['confidence'] ?? 3);
-            $review['comments_to_editor'] = trim((string) ($_POST['comments_to_editor'] ?? ''));
-            $review['comments_to_author'] = trim((string) ($_POST['comments_to_author'] ?? ''));
-            $review['completed_at'] = $now;
-            replaceById($store['reviews'], $reviewId, $review);
-            addLog($store, (int) $review['submission_id'], $currentUser['email'], 'Review filed.');
-            saveStore($dataFile, $store);
+            $stmt = getDB()->prepare('UPDATE reviews SET recommendation = ?, confidence = ?, comments_to_editor = ?, comments_to_author = ?, completed_at = ? WHERE id = ?');
+            $stmt->execute([
+                (string) ($_POST['recommendation'] ?? 'Major Revision'),
+                (int) ($_POST['confidence'] ?? 3),
+                trim((string) ($_POST['comments_to_editor'] ?? '')),
+                trim((string) ($_POST['comments_to_author'] ?? '')),
+                $now, $reviewId
+            ]);
+            addLog((int) $review['submission_id'], $currentUser['email'], 'Review filed.');
             $flash = 'Review filed into the editor dossier.';
         }
 
         if ($action === 'record_decision' && in_array($currentUser['role'], ['admin', 'editor'], true)) {
             $submissionId = (int) ($_POST['submission_id'] ?? 0);
-            $submission = findById($store['submissions'], $submissionId);
+            $submission = findById('submissions', $submissionId);
             if (!$submission) {
                 throw new RuntimeException('Invalid submission.');
             }
-
             $decision = (string) ($_POST['decision'] ?? 'Revise and Resubmit');
-            $store['decisions'][] = [
-                'id' => nextId($store, 'decisions'),
-                'submission_id' => $submissionId,
-                'editor_id' => (int) $currentUser['id'],
-                'decision' => $decision,
-                'note' => trim((string) ($_POST['note'] ?? '')),
-                'created_at' => $now,
-            ];
-            
-            $submission['status'] = $decision;
-            $submission['editor_id'] = (int) $currentUser['id'];
-            $submission['updated_at'] = $now;
-            replaceById($store['submissions'], $submissionId, $submission);
-            addLog($store, $submissionId, $currentUser['email'], 'Decision recorded: ' . $decision);
-            saveStore($dataFile, $store);
+            $decId = nextId('decisions');
+            $stmt = getDB()->prepare('INSERT INTO decisions (id, submission_id, editor_id, decision, note, created_at) VALUES (?, ?, ?, ?, ?, ?)');
+            $stmt->execute([$decId, $submissionId, (int)$currentUser['id'], $decision, trim((string) ($_POST['note'] ?? '')), $now]);
+            $stmt = getDB()->prepare('UPDATE submissions SET status = ?, editor_id = ?, updated_at = ? WHERE id = ?');
+            $stmt->execute([$decision, (int)$currentUser['id'], $now, $submissionId]);
+            addLog($submissionId, $currentUser['email'], 'Decision recorded: ' . $decision);
             $flash = 'Decision locked and logged.';
         }
 
-
         if ($action === 'create_contest' && $currentUser['role'] === 'admin') {
             $clean = requireFields($_POST, ['name', 'description', 'deadline']);
-            $store['contests'][] = [
-                'id' => nextId($store, 'contests'),
-                'name' => $clean['name'],
-                'description' => $clean['description'],
-                'deadline' => $clean['deadline'],
-                'status' => 'pending',
-                'created_by' => (int)$currentUser['id'],
-                'banned_user_ids' => [],
-                'created_at' => $now,
-            ];
-            addLog($store, null, $currentUser['email'], 'Contest created: ' . $clean['name']);
-            saveStore($dataFile, $store);
+            $contestId = nextId('contests');
+            $stmt = getDB()->prepare('INSERT INTO contests (id, name, description, deadline, status, created_by, banned_user_ids, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+            $stmt->execute([
+                $contestId, $clean['name'], $clean['description'], $clean['deadline'],
+                'pending', (int)$currentUser['id'], '[]', $now
+            ]);
+            addLog(null, $currentUser['email'], 'Contest created: ' . $clean['name']);
             $flash = 'Contest "' . $clean['name'] . '" created.';
         }
 
         if ($action === 'start_contest' && $currentUser['role'] === 'admin') {
             $contestId = (int)($_POST['contest_id'] ?? 0);
-            $contest = contestById($store, $contestId);
+            $contest = contestById($contestId);
             if (!$contest) throw new RuntimeException('Contest not found.');
-            $contest['status'] = 'active';
-            replaceById($store['contests'], $contestId, $contest);
-            addLog($store, null, $currentUser['email'], 'Contest started: ' . $contest['name']);
-            saveStore($dataFile, $store);
+            getDB()->prepare("UPDATE contests SET status = 'active' WHERE id = ?")->execute([$contestId]);
+            addLog(null, $currentUser['email'], 'Contest started: ' . $contest['name']);
             $flash = 'Contest "' . $contest['name'] . '" is now active.';
         }
 
         if ($action === 'end_contest' && $currentUser['role'] === 'admin') {
             $contestId = (int)($_POST['contest_id'] ?? 0);
-            $contest = contestById($store, $contestId);
+            $contest = contestById($contestId);
             if (!$contest) throw new RuntimeException('Contest not found.');
-            $contest['status'] = 'ended';
-            replaceById($store['contests'], $contestId, $contest);
-            addLog($store, null, $currentUser['email'], 'Contest ended: ' . $contest['name']);
-            saveStore($dataFile, $store);
+            getDB()->prepare("UPDATE contests SET status = 'ended' WHERE id = ?")->execute([$contestId]);
+            addLog(null, $currentUser['email'], 'Contest ended: ' . $contest['name']);
             $flash = 'Contest "' . $contest['name'] . '" has ended.';
         }
 
         if ($action === 'submit_contest_review' && in_array($currentUser['role'], ['admin', 'reviewer'], true)) {
             $submissionId = (int)($_POST['contest_submission_id'] ?? 0);
-            $submission = findById($store['contest_submissions'], $submissionId);
+            $submission = findById('contest_submissions', $submissionId);
             if (!$submission) throw new RuntimeException('Contest submission not found.');
-
-            $contest = contestById($store, (int)$submission['contest_id']);
+            $contest = contestById((int)$submission['contest_id']);
             if (!$contest || $contest['status'] !== 'active') throw new RuntimeException('Contest is not active.');
-
-            $existingReview = current(array_filter($store['contest_reviews'], fn($r) =>
-                (int)$r['contest_submission_id'] === $submissionId && (int)$r['reviewer_id'] === (int)$currentUser['id']
-            ));
-            if ($existingReview) throw new RuntimeException('You already reviewed this submission.');
-
+            $existingStmt = getDB()->prepare('SELECT COUNT(*) AS c FROM contest_reviews WHERE contest_submission_id = ? AND reviewer_id = ?');
+            $existingStmt->execute([$submissionId, (int)$currentUser['id']]);
+            if ((int)$existingStmt->fetch()['c'] > 0) throw new RuntimeException('You already reviewed this submission.');
             $score = (int)($_POST['score'] ?? 0);
             if ($score < 0 || $score > 100) throw new RuntimeException('Score must be between 0 and 100.');
             $comment = trim((string)($_POST['comment'] ?? ''));
-
-            $store['contest_reviews'][] = [
-                'id' => nextId($store, 'contest_reviews'),
-                'contest_submission_id' => $submissionId,
-                'reviewer_id' => (int)$currentUser['id'],
-                'reviewer_name' => $currentUser['name'],
-                'score' => $score,
-                'comment' => $comment,
-                'submitted_at' => $now,
-            ];
-            addLog($store, null, $currentUser['email'], 'Contest review submitted for submission #' . $submissionId);
-            saveStore($dataFile, $store);
+            $crId = nextId('contest_reviews');
+            $stmt = getDB()->prepare('INSERT INTO contest_reviews (id, contest_submission_id, reviewer_id, reviewer_name, score, comment, submitted_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
+            $stmt->execute([$crId, $submissionId, (int)$currentUser['id'], $currentUser['name'], $score, $comment, $now]);
+            addLog(null, $currentUser['email'], 'Contest review submitted for submission #' . $submissionId);
             header('Location: ?view=contest&contest_id=' . $submission['contest_id'] . '&ctab=review');
             exit;
         }
 
         if ($action === 'submit_contest_final_score' && in_array($currentUser['role'], ['admin', 'editor'], true)) {
             $submissionId = (int)($_POST['contest_submission_id'] ?? 0);
-            $submission = findById($store['contest_submissions'], $submissionId);
+            $submission = findById('contest_submissions', $submissionId);
             if (!$submission) throw new RuntimeException('Contest submission not found.');
-
             $fsScore = (int)($_POST['final_score'] ?? 0);
             if ($fsScore < 0 || $fsScore > 100) throw new RuntimeException('Score must be between 0 and 100.');
-
-            $existing = contestFinalScoreForSubmission($store, $submissionId);
+            $existing = contestFinalScoreForSubmission($submissionId);
             if ($existing) {
-                $existing['final_score'] = $fsScore;
-                $existing['editor_id'] = (int)$currentUser['id'];
-                $existing['submitted_at'] = $now;
-                replaceById($store['contest_final_scores'], (int)$existing['id'], $existing);
+                $stmt = getDB()->prepare('UPDATE contest_final_scores SET final_score = ?, editor_id = ?, submitted_at = ? WHERE id = ?');
+                $stmt->execute([$fsScore, (int)$currentUser['id'], $now, (int)$existing['id']]);
             } else {
-                $store['contest_final_scores'][] = [
-                    'id' => nextId($store, 'contest_final_scores'),
-                    'contest_submission_id' => $submissionId,
-                    'editor_id' => (int)$currentUser['id'],
-                    'final_score' => $fsScore,
-                    'submitted_at' => $now,
-                ];
+                $fsId = nextId('contest_final_scores');
+                $stmt = getDB()->prepare('INSERT INTO contest_final_scores (id, contest_submission_id, editor_id, final_score, submitted_at) VALUES (?, ?, ?, ?, ?)');
+                $stmt->execute([$fsId, $submissionId, (int)$currentUser['id'], $fsScore, $now]);
             }
-            addLog($store, null, $currentUser['email'], 'Contest final score set for submission #' . $submissionId);
-            saveStore($dataFile, $store);
+            addLog(null, $currentUser['email'], 'Contest final score set for submission #' . $submissionId);
             header('Location: ?view=contest&contest_id=' . $submission['contest_id'] . '&ctab=score');
             exit;
         }
@@ -943,14 +1099,14 @@ if ($requestMethod === 'POST') {
         if ($action === 'ban_from_contest' && $currentUser['role'] === 'admin') {
             $contestId = (int)($_POST['contest_id'] ?? 0);
             $userId = (int)($_POST['user_id'] ?? 0);
-            $contest = contestById($store, $contestId);
+            $contest = contestById($contestId);
             if (!$contest) throw new RuntimeException('Contest not found.');
-            if (!isBannedFromContest($contest, $userId)) {
-                $contest['banned_user_ids'][] = $userId;
-                replaceById($store['contests'], $contestId, $contest);
-                $user = findById($store['users'], $userId);
-                addLog($store, null, $currentUser['email'], 'Banned ' . ($user['email'] ?? 'user#' . $userId) . ' from contest: ' . $contest['name']);
-                saveStore($dataFile, $store);
+            $banned = json_decode($contest['banned_user_ids'] ?? '[]', true);
+            if (!in_array($userId, $banned)) {
+                $banned[] = $userId;
+                getDB()->prepare('UPDATE contests SET banned_user_ids = ? WHERE id = ?')->execute([json_encode($banned, JSON_UNESCAPED_SLASHES), $contestId]);
+                $user = findById('users', $userId);
+                addLog(null, $currentUser['email'], 'Banned ' . ($user['email'] ?? 'user#' . $userId) . ' from contest: ' . $contest['name']);
             }
             $flash = 'User banned from contest.';
         }
@@ -958,13 +1114,13 @@ if ($requestMethod === 'POST') {
         if ($action === 'unban_from_contest' && $currentUser['role'] === 'admin') {
             $contestId = (int)($_POST['contest_id'] ?? 0);
             $userId = (int)($_POST['user_id'] ?? 0);
-            $contest = contestById($store, $contestId);
+            $contest = contestById($contestId);
             if (!$contest) throw new RuntimeException('Contest not found.');
-            $contest['banned_user_ids'] = array_values(array_filter($contest['banned_user_ids'], fn($id) => (int)$id !== $userId));
-            replaceById($store['contests'], $contestId, $contest);
-            $user = findById($store['users'], $userId);
-            addLog($store, null, $currentUser['email'], 'Unbanned ' . ($user['email'] ?? 'user#' . $userId) . ' from contest: ' . $contest['name']);
-            saveStore($dataFile, $store);
+            $banned = json_decode($contest['banned_user_ids'] ?? '[]', true);
+            $banned = array_values(array_filter($banned, fn($id) => (int)$id !== $userId));
+            getDB()->prepare('UPDATE contests SET banned_user_ids = ? WHERE id = ?')->execute([json_encode($banned, JSON_UNESCAPED_SLASHES), $contestId]);
+            $user = findById('users', $userId);
+            addLog(null, $currentUser['email'], 'Unbanned ' . ($user['email'] ?? 'user#' . $userId) . ' from contest: ' . $contest['name']);
             $flash = 'User unbanned from contest.';
         }
     } catch (Throwable $throwable) {
@@ -972,7 +1128,7 @@ if ($requestMethod === 'POST') {
     }
 }
 
-$currentUser = findById($store['users'], (int) ($_SESSION['user_id'] ?? 0));
+$currentUser = findById('users', (int) ($_SESSION['user_id'] ?? 0));
 $isSetup = !$hasAdmin && !$currentUser;
 $needsLogin = $hasAdmin && !$currentUser;
 $view = (string) ($_GET['view'] ?? ($currentUser['role'] ?? 'login'));
@@ -981,21 +1137,27 @@ if (!in_array($view, $allowedViews, true)) {
     $view = $currentUser['role'] ?? 'login';
 }
 
-$reviewers = array_values(array_filter($store['users'], fn (array $user): bool => in_array($user['role'], ['admin', 'reviewer'], true)));
-$submissions = $store['submissions'];
-usort($submissions, function (array $left, array $right): int {
-    return ((int) $left['priority'] <=> (int) $right['priority']) ?: strcmp($right['updated_at'], $left['updated_at']);
-});
-$reviews = $store['reviews'];
-usort($reviews, fn (array $left, array $right): int => strcmp((string) ($right['completed_at'] ?? $right['due_at']), (string) ($left['completed_at'] ?? $left['due_at'])));
-$decisions = array_reverse($store['decisions']);
-$log = array_slice(array_reverse($store['activity_log']), 0, 12);
+$db = getDB();
+
+$reviewers = $db->query("SELECT * FROM users WHERE role IN ('admin', 'reviewer')")->fetchAll();
+
+$submissions = $db->query("SELECT * FROM submissions ORDER BY priority ASC, updated_at DESC")->fetchAll();
+
+$reviews = $db->query("SELECT * FROM reviews ORDER BY COALESCE(completed_at, due_at) DESC")->fetchAll();
+
+$decisions = $db->query("SELECT * FROM decisions ORDER BY id DESC")->fetchAll();
+
+$log = $db->query("SELECT * FROM activity_log ORDER BY id DESC LIMIT 12")->fetchAll();
+
+$triageCount = (int)$db->query("SELECT COUNT(*) AS c FROM submissions WHERE status = 'Needs Editor Triage'")->fetch()['c'];
+$pendingReviews = (int)$db->query("SELECT COUNT(*) AS c FROM reviews WHERE completed_at IS NULL")->fetch()['c'];
+$decidedCount = (int)$db->query("SELECT COUNT(*) AS c FROM decisions")->fetch()['c'];
 
 $counts = [
-    'triage' => count(array_filter($store['submissions'], fn (array $s): bool => $s['status'] === 'Needs Editor Triage')),
-    'underReview' => count(array_filter($store['reviews'], fn (array $r): bool => empty($r['completed_at']))),
-    'pendingReviews' => count(array_filter($store['reviews'], fn (array $r): bool => empty($r['completed_at']))),
-    'decided' => count($store['decisions']),
+    'triage' => $triageCount,
+    'underReview' => $pendingReviews,
+    'pendingReviews' => $pendingReviews,
+    'decided' => $decidedCount,
 ];
 ?>
 <!DOCTYPE html>
@@ -1003,7 +1165,7 @@ $counts = [
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>BHSJCS Editorial Manager</title>
+    <title>__short_name__ Editorial Manager</title>
     <link href="https://fonts.googleapis.com/css2?family=Roboto+Mono&display=swap" rel="stylesheet">
 
 
@@ -1225,7 +1387,6 @@ $counts = [
             color: var(--muted);
         }
 
-        /* Filed review row in workbench */
         tr.review-row-filed {
             opacity: 0.78;
         }
@@ -1240,8 +1401,6 @@ $counts = [
             font-size: 12px;
             margin-bottom: 6px;
         }
-
-        /*  Review Dossier  */
 
         .dossier-toolbar {
             display: flex;
@@ -1422,10 +1581,13 @@ $counts = [
             <?php if (in_array($currentUser['role'], ['admin', 'editor'], true)): ?>
                 <button type="button" onclick="window.open('?view=accepted_manuscripts', 'AcceptedManuscripts', 'width=1000,height=600,scrollbars=yes,resizable=yes')">VIEW ACCEPTED</button>
             <?php endif; ?>
-            <?php foreach ($store['contests'] as $c): if ($c['status'] !== 'ended'): ?>
+            <?php
+            $activeContests = $db->query("SELECT * FROM contests WHERE status != 'ended'")->fetchAll();
+            foreach ($activeContests as $c): ?>
                 <a href="?view=contest&contest_id=<?php echo h($c['id']); ?>" target="_blank">GO TO CONTEST - <?php echo h(strtoupper($c['name'])); ?></a>
-            <?php endif; endforeach; ?>
-            <?php if (count(array_filter($store['contests'], fn($c) => $c['status'] === 'ended')) > 0): ?>
+            <?php endforeach; ?>
+            <?php $endedCount = (int)$db->query("SELECT COUNT(*) AS c FROM contests WHERE status = 'ended'")->fetch()['c']; ?>
+            <?php if ($endedCount > 0): ?>
                 <button type="button" onclick="window.open('?view=archived_contests', 'ArchivedContests', 'width=900,height=500,scrollbars=yes,resizable=yes')">ARCHIVED CONTESTS</button>
             <?php endif; ?>
             <form method="post">
@@ -1438,10 +1600,13 @@ $counts = [
         <nav aria-label="Public navigation">
             <a href="?view=guidelines" aria-current="<?php echo $view === 'guidelines' ? 'page' : 'false'; ?>">GUIDELINES</a>
             <a href="./" aria-current="<?php echo $view !== 'guidelines' ? 'page' : 'false'; ?>">LOGIN</a>
-            <?php foreach ($store['contests'] as $c): if ($c['status'] !== 'ended'): ?>
+            <?php
+            $activeContests = $db->query("SELECT * FROM contests WHERE status != 'ended'")->fetchAll();
+            foreach ($activeContests as $c): ?>
                 <a href="?view=contest&contest_id=<?php echo h($c['id']); ?>" target="_blank">GO TO CONTEST - <?php echo h(strtoupper($c['name'])); ?></a>
-            <?php endif; endforeach; ?>
-            <?php if (count(array_filter($store['contests'], fn($c) => $c['status'] === 'ended')) > 0): ?>
+            <?php endforeach; ?>
+            <?php $endedCount = (int)$db->query("SELECT COUNT(*) AS c FROM contests WHERE status = 'ended'")->fetch()['c']; ?>
+            <?php if ($endedCount > 0): ?>
                 <a href="?view=archived_contests" target="_blank">ARCHIVED CONTESTS</a>
             <?php endif; ?>
         </nav>
@@ -1473,15 +1638,20 @@ $counts = [
     <?php elseif ($view === 'contest'): ?>
         <?php
         $contestId = (int)($_GET['contest_id'] ?? 0);
-        $contest = contestById($store, $contestId);
+        $contest = contestById($contestId);
         if (!$contest): ?>
             <div class="error">Contest not found.</div>
         <?php else:
-            $contestSubmissions = contestSubmissionsForContest($store, $contestId);
+            $contestSubmissions = contestSubmissionsForContest($contestId);
             $nowDate = date('d-m-Y H:i:s');
             $canSubmit = $contest['status'] === 'active' && $nowDate <= ($contest['deadline'] . ' 23:59:59');
             if ($currentUser && isBannedFromContest($contest, (int)$currentUser['id'])) $canSubmit = false;
-            $myContestSubmission = $currentUser ? current(array_filter($contestSubmissions, fn($s) => (int)$s['user_id'] === (int)$currentUser['id'])) : null;
+            $myContestSubmission = null;
+            if ($currentUser) {
+                $csStmt = $db->prepare('SELECT * FROM contest_submissions WHERE contest_id = ? AND user_id = ? LIMIT 1');
+                $csStmt->execute([$contestId, (int)$currentUser['id']]);
+                $myContestSubmission = $csStmt->fetch() ?: null;
+            }
             $submitBlocked = $currentUser && $myContestSubmission;
             $contestTab = (string)($_GET['ctab'] ?? 'description');
             $allowedTabs = ['description', 'leaderboard', 'submit', 'myscore', 'review', 'score', 'manage'];
@@ -1545,7 +1715,7 @@ $counts = [
                 $leaderboard = [];
                 foreach ($contestSubmissions as $cs) {
                     if (isBannedFromContest($contest, (int)$cs['user_id'])) continue;
-                    $fs = contestFinalScoreForSubmission($store, (int)$cs['id']);
+                    $fs = contestFinalScoreForSubmission((int)$cs['id']);
                     $score = $fs ? (int)$fs['final_score'] : null;
                     $leaderboard[] = ['submission' => $cs, 'score' => $score];
                 }
@@ -1603,12 +1773,13 @@ $counts = [
                         <span class="small"><?php echo h($myContestSubmission['submitted_at']); ?></span>
                     </div>
                     <p><strong><?php echo h($myContestSubmission['title']); ?></strong></p>
-                    <?php if (!empty($myContestSubmission['file'])): ?>
+                    <?php $csFile = json_decode($myContestSubmission['file'] ?? '{}', true); ?>
+                    <?php if (!empty($csFile)): ?>
                         <p><a href="?download_contest=<?php echo h($myContestSubmission['id']); ?>" target="_blank">Download PDF</a></p>
                     <?php endif; ?>
                 </div>
                 <h3>My Score</h3>
-                <?php $myFs = contestFinalScoreForSubmission($store, (int)$myContestSubmission['id']); ?>
+                <?php $myFs = contestFinalScoreForSubmission((int)$myContestSubmission['id']); ?>
                 <?php if ($myFs): ?>
                     <p>Final Score: <span class="score-badge"><?php echo h($myFs['final_score']); ?></span></p>
                 <?php else: ?>
@@ -1624,10 +1795,10 @@ $counts = [
                 <?php else: ?>
                     <?php foreach ($contestSubmissions as $cs): ?>
                         <?php
-                        $alreadyReviewed = current(array_filter($store['contest_reviews'], fn($r) =>
-                            (int)$r['contest_submission_id'] === (int)$cs['id'] && (int)$r['reviewer_id'] === (int)$currentUser['id']
-                        ));
-                        $allReviews = contestReviewsForSubmission($store, (int)$cs['id']);
+                        $alreadyReviewedStmt = $db->prepare('SELECT * FROM contest_reviews WHERE contest_submission_id = ? AND reviewer_id = ? LIMIT 1');
+                        $alreadyReviewedStmt->execute([(int)$cs['id'], (int)$currentUser['id']]);
+                        $alreadyReviewed = $alreadyReviewedStmt->fetch() ?: null;
+                        $allReviews = contestReviewsForSubmission((int)$cs['id']);
                         ?>
                         <div class="contest-submission-box">
                             <div class="sub-header">
@@ -1635,7 +1806,8 @@ $counts = [
                                 <span class="small"><?php echo h($cs['submitted_at']); ?></span>
                             </div>
                             <p><strong><?php echo h($cs['title'] ?? ''); ?></strong></p>
-                            <?php if (!empty($cs['file'])): ?>
+                            <?php $csFile = json_decode($cs['file'] ?? '{}', true); ?>
+                            <?php if (!empty($csFile)): ?>
                                 <p><a href="?download_contest=<?php echo h($cs['id']); ?>" target="_blank">View PDF</a></p>
                             <?php endif; ?>
                             <?php if ($alreadyReviewed): ?>
@@ -1710,8 +1882,8 @@ $counts = [
                         <tbody>
                         <?php foreach ($contestSubmissions as $cs): ?>
                             <?php
-                            $allReviews = contestReviewsForSubmission($store, (int)$cs['id']);
-                            $existingFs = contestFinalScoreForSubmission($store, (int)$cs['id']);
+                            $allReviews = contestReviewsForSubmission((int)$cs['id']);
+                            $existingFs = contestFinalScoreForSubmission((int)$cs['id']);
                             $modalId = 'scoreModal_' . $cs['id'];
                             ?>
                             <tr>
@@ -1733,7 +1905,7 @@ $counts = [
                                         <?php endif; ?>
                                     </span>
                                 </td>
-                                <td><strong><?php echo h($cs['title'] ?? ''); ?></strong><?php if (!empty($cs['file'])): ?><br><a href="?download_contest=<?php echo h($cs['id']); ?>" target="_blank" class="small">PDF</a><?php endif; ?></td>
+                                <td><strong><?php echo h($cs['title'] ?? ''); ?></strong><?php $csFile = json_decode($cs['file'] ?? '{}', true); if (!empty($csFile)): ?><br><a href="?download_contest=<?php echo h($cs['id']); ?>" target="_blank" class="small">PDF</a><?php endif; ?></td>
                                 <td><?php echo $existingFs ? '<span class="score-badge">' . h($existingFs['final_score']) . '</span>' : '<span class="small">Not set</span>'; ?></td>
                                 <td>
                                     <button type="button" onclick="document.getElementById('<?php echo $modalId; ?>').style.display='block'">SCORE</button>
@@ -1803,12 +1975,12 @@ $counts = [
                             <thead><tr><th>User</th><th>Title</th><th>Submitted</th><th>Reviews</th><th>Final Score</th><th></th></tr></thead>
                             <tbody>
                             <?php foreach ($activeParticipants as $cs):
-                                $partReviews = contestReviewsForSubmission($store, (int)$cs['id']);
-                                $partFs = contestFinalScoreForSubmission($store, (int)$cs['id']);
+                                $partReviews = contestReviewsForSubmission((int)$cs['id']);
+                                $partFs = contestFinalScoreForSubmission((int)$cs['id']);
                             ?>
                                 <tr>
                                     <td><?php echo h($cs['user_name']); ?></td>
-                                    <td><strong><?php echo h($cs['title'] ?? ''); ?></strong><?php if (!empty($cs['file'])): ?><br><a href="?download_contest=<?php echo h($cs['id']); ?>" target="_blank" class="small">PDF</a><?php endif; ?></td>
+                                    <td><strong><?php echo h($cs['title'] ?? ''); ?></strong><?php $csFile = json_decode($cs['file'] ?? '{}', true); if (!empty($csFile)): ?><br><a href="?download_contest=<?php echo h($cs['id']); ?>" target="_blank" class="small">PDF</a><?php endif; ?></td>
                                     <td><span class="small"><?php echo h($cs['submitted_at']); ?></span></td>
                                     <td><?php echo count($partReviews) > 0 ? h(count($partReviews)) : '<span class="small">0</span>'; ?></td>
                                     <td><?php echo $partFs ? '<span class="score-badge">' . h($partFs['final_score']) . '</span>' : '<span class="small">Not set</span>'; ?></td>
@@ -1836,11 +2008,11 @@ $counts = [
                         <thead><tr><th>User</th><th>Title</th><th>Submitted</th><th>Final Score</th><th></th></tr></thead>
                         <tbody>
                         <?php foreach ($blockedParticipants as $cs):
-                            $bpFs = contestFinalScoreForSubmission($store, (int)$cs['id']);
+                            $bpFs = contestFinalScoreForSubmission((int)$cs['id']);
                         ?>
                             <tr>
                                 <td><?php echo h($cs['user_name']); ?></td>
-                                <td><strong><?php echo h($cs['title'] ?? ''); ?></strong><?php if (!empty($cs['file'])): ?><br><a href="?download_contest=<?php echo h($cs['id']); ?>" target="_blank" class="small">PDF</a><?php endif; ?></td>
+                                <td><strong><?php echo h($cs['title'] ?? ''); ?></strong><?php $csFile = json_decode($cs['file'] ?? '{}', true); if (!empty($csFile)): ?><br><a href="?download_contest=<?php echo h($cs['id']); ?>" target="_blank" class="small">PDF</a><?php endif; ?></td>
                                 <td><span class="small"><?php echo h($cs['submitted_at']); ?></span></td>
                                 <td><?php echo $bpFs ? '<span class="score-badge">' . h($bpFs['final_score']) . '</span>' : '<span class="small">Not set</span>'; ?></td>
                                 <td>
@@ -1931,7 +2103,8 @@ $counts = [
                     <table>
                         <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Expertise</th></tr></thead>
                         <tbody>
-                        <?php foreach ($store['users'] as $user): ?>
+                        <?php $allUsers = $db->query('SELECT * FROM users')->fetchAll(); ?>
+                        <?php foreach ($allUsers as $user): ?>
                             <tr><td><?php echo h($user['name']); ?></td><td><?php echo h($user['email']); ?></td><td><?php echo h($user['role']); ?></td><td><?php echo h($user['expertise']); ?></td></tr>
                         <?php endforeach; ?>
                         </tbody>
@@ -1952,13 +2125,14 @@ $counts = [
                 </fieldset>
                 <section class="panel span-8">
                     <h2>Contest Manager</h2>
-                    <?php if (count($store['contests']) === 0): ?>
+                    <?php $allContests = $db->query('SELECT * FROM contests ORDER BY id DESC')->fetchAll(); ?>
+                    <?php if (count($allContests) === 0): ?>
                         <p class="small">No contests created yet.</p>
                     <?php else: ?>
                         <table>
                             <thead><tr><th>Name</th><th>Status</th><th>Deadline</th><th>Actions</th></tr></thead>
                             <tbody>
-                            <?php foreach (array_reverse($store['contests']) as $contest): ?>
+                            <?php foreach ($allContests as $contest): ?>
                                 <tr>
                                     <td><strong><?php echo h($contest['name']); ?></strong></td>
                                     <td><?php echo statusBadge(ucfirst($contest['status'])); ?></td>
@@ -1987,11 +2161,12 @@ $counts = [
                                     <tr>
                                         <td colspan="4" style="padding-left:20px">
                                             <span class="small">Banned users: </span>
-                                            <?php if (count($contest['banned_user_ids'] ?? []) === 0): ?>
+                                            <?php $banned = json_decode($contest['banned_user_ids'] ?? '[]', true); ?>
+                                            <?php if (count($banned) === 0): ?>
                                                 <span class="small">None</span>
                                             <?php else: ?>
-                                                <?php foreach ($contest['banned_user_ids'] as $bid): ?>
-                                                    <?php $bu = findById($store['users'], (int)$bid); ?>
+                                                <?php foreach ($banned as $bid): ?>
+                                                    <?php $bu = findById('users', (int)$bid); ?>
                                                     <span class="small" style="border:1px solid var(--danger);padding:1px 4px;margin:0 2px">
                                                         <?php echo h($bu['name'] ?? 'User#' . $bid); ?>
                                                         <form method="post" style="display:inline">
@@ -2017,8 +2192,7 @@ $counts = [
 
         <?php if ($view === 'editor' && in_array($currentUser['role'], ['admin', 'editor'], true)): ?>
             <?php
-            $triageSubmissions = array_values(array_filter($submissions, fn(array $s): bool => $s['status'] === 'Needs Editor Triage'));
-            $allSubmissions = $submissions;
+            $triageSubmissions = $db->query("SELECT * FROM submissions WHERE status = 'Needs Editor Triage' ORDER BY priority ASC, updated_at DESC")->fetchAll();
             ?>
             <div class="grid">
                 <section class="panel span-8">
@@ -2040,7 +2214,9 @@ $counts = [
                         <tbody id="cmdTableBody">
                         <?php foreach ($triageSubmissions as $submission): ?>
                             <?php
-                            $assignedCount = count(array_filter($store['reviews'], fn($r) => (int)$r['submission_id'] === (int)$submission['id']));
+                            $assignedCountStmt = $db->prepare('SELECT COUNT(*) AS c FROM reviews WHERE submission_id = ?');
+                            $assignedCountStmt->execute([(int)$submission['id']]);
+                            $assignedCount = (int)$assignedCountStmt->fetch()['c'];
                             ?>
                             <tr data-search="<?php echo h(strtolower($submission['tracking_code'] . ' ' . $submission['title'] . ' ' . $submission['author_name'] . ' ' . $submission['section'] . ' ' . $submission['status'])); ?>">
                                 <td><?php echo h($submission['tracking_code']); ?></td>
@@ -2092,8 +2268,8 @@ $counts = [
                                 oninput="vaultFilter(this.value)"
                                 style="margin-bottom:4px"
                             >
-                            <!-- FIX: Show ALL submissions in decision vault, not just triage -->
                             <select name="submission_id" id="vaultSelect" size="4" style="height:auto">
+                                <?php $allSubmissions = $db->query('SELECT * FROM submissions ORDER BY priority ASC, updated_at DESC')->fetchAll(); ?>
                                 <?php foreach ($allSubmissions as $submission): ?>
                                     <option value="<?php echo h($submission['id']); ?>" data-search="<?php echo h(strtolower($submission['tracking_code'] . ' ' . $submission['title'] . ' ' . $submission['author_name'])); ?>"><?php echo h($submission['tracking_code']); ?> - <?php echo h($submission['title']); ?></option>
                                 <?php endforeach; ?>
@@ -2115,7 +2291,6 @@ $counts = [
                         <input type="hidden" name="action" value="assign_review">
                         <div class="grid">
                             <label class="span-6">Manuscript
-                                <!-- FIX: Show Needs Triage manuscripts in assignment dropdown -->
                                 <select name="submission_id" required>
                                     <?php foreach ($triageSubmissions as $submission): ?>
                                         <option value="<?php echo h($submission['id']); ?>"><?php echo h($submission['tracking_code']); ?> - <?php echo h($submission['title']); ?></option>
@@ -2134,7 +2309,7 @@ $counts = [
                                 <input name="due_at" type="date" value="<?php echo h(date('d-m-Y', strtotime('+14 days'))); ?>" required>
                             </label>
                             <label class="span-8">Reviewer Task
-                                <textarea name="task_note" required>Evaluate methods, novelty, reproducibility, ethical concerns, and suitability for BHSJCS.</textarea>
+                                <textarea name="task_note" required>Evaluate methods, novelty, reproducibility, ethical concerns, and suitability for __short_name__.</textarea>
                             </label>
                         </div>
                         <button type="submit" <?php echo count($triageSubmissions) === 0 || count($reviewers) === 0 ? 'disabled' : ''; ?>>Assign Review Task</button>
@@ -2143,9 +2318,15 @@ $counts = [
                 </fieldset>
 
                 <?php
-                $submissionsWithReviews = array_filter($submissions, function(array $sub) use ($store): bool {
-                    return count(reviewsForSubmission($store, (int) $sub['id'])) > 0;
-                });
+                $submissionsWithReviews = [];
+                $allSubData = $db->query('SELECT * FROM submissions')->fetchAll();
+                foreach ($allSubData as $sub) {
+                    $revCountStmt = $db->prepare('SELECT COUNT(*) AS c FROM reviews WHERE submission_id = ?');
+                    $revCountStmt->execute([(int)$sub['id']]);
+                    if ((int)$revCountStmt->fetch()['c'] > 0) {
+                        $submissionsWithReviews[] = $sub;
+                    }
+                }
                 ?>
                 <section class="panel span-12">
                     <div class="dossier-toolbar">
@@ -2167,7 +2348,7 @@ $counts = [
                     <?php else: ?>
                         <?php foreach ($submissionsWithReviews as $sub): ?>
                             <?php
-                            $subReviews = reviewsForSubmission($store, (int) $sub['id']);
+                            $subReviews = reviewsForSubmission((int) $sub['id']);
                             $completedCount = count(array_filter($subReviews, fn($r) => !empty($r['completed_at'])));
                             $totalCount = count($subReviews);
                             $subSearchText = strtolower(
@@ -2285,7 +2466,7 @@ $counts = [
                             <?php if ($currentUser['role'] === 'admin' || (int) $submission['author_id'] === (int) $currentUser['id']): ?>
                                 <tr>
                                     <td><?php echo h($submission['tracking_code']); ?></td>
-                                    <td><?php echo h($submission['title']); ?><br><?php echo fileLinks($submission); ?><?php echo authorFeedback($store, $submission); ?></td>
+                                    <td><?php echo h($submission['title']); ?><br><?php echo fileLinks($submission); ?><?php echo authorFeedback($submission); ?></td>
                                     <td><?php echo statusBadge($submission['status']); ?></td>
                                 </tr>
                             <?php endif; ?>
@@ -2300,13 +2481,14 @@ $counts = [
             <section class="panel">
                 <h2>Reviewer Workbench</h2>
                 <?php
-               
-                $myReviews = array_filter($reviews, function(array $review) use ($currentUser): bool {
-                    if ($currentUser['role'] === 'reviewer' && (int)$review['reviewer_id'] !== (int)$currentUser['id']) {
-                        return false;
-                    }
-                    return true;
-                });
+                $myReviews = [];
+                if ($currentUser['role'] === 'reviewer') {
+                    $stmt = $db->prepare('SELECT * FROM reviews WHERE reviewer_id = ? ORDER BY COALESCE(completed_at, due_at) DESC');
+                    $stmt->execute([(int)$currentUser['id']]);
+                    $myReviews = $stmt->fetchAll();
+                } else {
+                    $myReviews = $reviews;
+                }
                 $hasFiledReviews = count(array_filter($myReviews, fn($r) => !empty($r['completed_at']))) > 0;
                 ?>
                 <?php if ($hasFiledReviews): ?>
@@ -2318,7 +2500,7 @@ $counts = [
                     <thead><tr><th>Manuscript</th><th>Task</th><th>Due</th><th>Recommendation</th><th>File Review</th></tr></thead>
                     <tbody>
                     <?php foreach ($myReviews as $review): ?>
-                        <?php $submission = findById($store['submissions'], (int) $review['submission_id']); ?>
+                        <?php $submission = findById('submissions', (int) $review['submission_id']); ?>
                         <?php if (!$submission) { continue; } ?>
                         <?php $isFiled = !empty($review['completed_at']); ?>
                         <tr class="<?php echo $isFiled ? 'review-row-filed' : ''; ?>">
@@ -2328,7 +2510,7 @@ $counts = [
                                 <?php echo fileLinks($submission); ?><br>
                                 <?php echo statusBadge($submission['status']); ?>
                             </td>
-                            <td><?php echo h($review['task_note'] ?? 'Evaluate methods, novelty, reproducibility, and suitability for BHSJCS.'); ?></td>
+                            <td><?php echo h($review['task_note'] ?? 'Evaluate methods, novelty, reproducibility, and suitability for __short_name__.'); ?></td>
                             <td><?php echo h($review['due_at']); ?></td>
                             <td>
                                 <?php echo statusBadge($review['recommendation']); ?>
@@ -2375,7 +2557,7 @@ $counts = [
                     <thead><tr><th>When</th><th>Decision</th><th>Manuscript</th></tr></thead>
                     <tbody>
                     <?php foreach ($decisions as $decision): ?>
-                        <?php $submission = findById($store['submissions'], (int) $decision['submission_id']); ?>
+                        <?php $submission = findById('submissions', (int) $decision['submission_id']); ?>
                         <tr><td><?php echo h($decision['created_at']); ?></td><td><?php echo statusBadge($decision['decision']); ?></td><td><?php echo h($submission['tracking_code'] ?? 'Unknown'); ?> - <?php echo h($submission['title'] ?? 'Missing manuscript'); ?></td></tr>
                     <?php endforeach; ?>
                     <?php if (count($decisions) === 0): ?><tr><td colspan="3">No decisions sealed yet.</td></tr><?php endif; ?>
@@ -2389,7 +2571,7 @@ $counts = [
                         <thead><tr><th>Time</th><th>Actor</th><th>Event</th></tr></thead>
                         <tbody>
                         <?php foreach ($log as $entry): ?>
-                            <?php $submission = $entry['submission_id'] ? findById($store['submissions'], (int) $entry['submission_id']) : null; ?>
+                            <?php $submission = $entry['submission_id'] ? findById('submissions', (int) $entry['submission_id']) : null; ?>
                             <tr><td><?php echo h($entry['created_at']); ?></td><td><?php echo h($entry['actor']); ?></td><td><?php echo h(($submission ? $submission['tracking_code'] . ': ' : '') . $entry['event']); ?></td></tr>
                         <?php endforeach; ?>
                         <?php if (count($log) === 0): ?><tr><td colspan="3">No audit entries yet.</td></tr><?php endif; ?>
